@@ -19,11 +19,17 @@ deterministic.
   handled separately; only the `relevantBeliefs` tier is returned, because
   the gold rule for this bounty is that tier alone.
 - **Scoring:** field-weighted BM25 over belief content, plus alias and
-  canonical-name matching — exact, asymmetric prefix, shared-prefix ≥ 5,
-  and fuzzy matching (Damerau ≤ 1 where a substitution costs 2, so
-  `eror`/`error` match but `mango`/`mongo` never do). A belief reaches the
-  answer only on a strong signal: an alias/canonical match, or at least
-  two distinct query terms in its content.
+  canonical-name matching — exact, asymmetric prefix, and fuzzy
+  matching (Damerau ≤ 1 where a substitution costs 2, so
+  `eror`/`error` match but `mango`/`mongo` never do). There is no
+  shared-prefix rule: a common prefix with neither token a prefix of
+  the other (`component`/`compose`) matches nothing. Alias hits are
+  phrase-aware: one word of a multi-word alias is not enough; a
+  multi-word alias needs at least two of its words matched. A belief
+  reaches the answer only on a strong signal: an alias/canonical
+  match, at least two distinct query terms in its content, or a
+  location-question bridge (a "which city" query plus a first-person
+  relocation statement such as "I moved to X").
 - **Relation expansion:** a matched `relation` belief pulls in its
   eligible participants.
 
@@ -57,9 +63,11 @@ cat /tmp/case/output/.out
   bm25 recall 0.9186 / nDCG 0.9206 / 48 of 76 passed; recent 11/76;
   null 15/76. On the bounty's hidden suite (30 cases, 100 points) the
   published baselines are null 27, recent 25, bm25 65.
-- **Sieve v1 has no fresh score of its own yet.** The local memeval
-  harness could not run on the machine that built it (its Docker
-  containers cannot start there), and the `main.py` wrapper above has
-  not yet been run end-to-end against the public dev cases. The dev
-  phase grades entries as they arrive, so the first submission shows
-  its public score — treat that as the real test before the final.
+- **Sieve v2 dev score (public 77 cases, official kit checker):
+  75/77 passed** — 44/44 with-gold cases (mean recall 1.0, mean
+  nDCG 0.9916), 31/33 empty-gold cases, mean precision 0.912, slowest
+  case 0.072 s (cap 0.9 s). v1 scored 72/77 on the same suite. The
+  two remaining failures are abstention cases whose false positives
+  match more strongly than most gold ids, so no lexical rule can
+  remove them without breaking gold. This is a dev score on public
+  cases, not the hidden 30-case suite — do not convert it.

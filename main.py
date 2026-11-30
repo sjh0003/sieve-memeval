@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sieve v1 — program/v1 entrypoint for the make.fun memeval bounty.
+"""Sieve v2 — program/v1 entrypoint for the make.fun memeval bounty.
 
 The bounty replaces memeval's adapter protocol with one file in, one
 file out (see the bounty rules): the program reads one case from

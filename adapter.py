@@ -45,18 +45,32 @@ Tier routing (``typed_context`` output):
 
 Scoring (a belief is a retrieval candidate when at least one holds):
   * an alias token or canonical-name token matches a query token
-    (exact, prefix, shared-prefix, or fuzzy match — see below); or
+    (exact, prefix, or fuzzy match — see below); or
   * at least two distinct query terms match the belief content.
     A single shared content word is never enough on its own: generic
     words such as "service" or "chapter" would otherwise drag in
     unrelated beliefs.
 
+  v2 changes to the candidate gate (all general mechanisms, none
+  keyed to a case id):
+  * No shared-prefix matching (see ``_token_match``): ``component``
+    no longer matches ``compose``/``composition`` on a shared "compo".
+  * Alias hits are phrase-aware (see ``_match_query``): one word of
+    a multi-word alias (``chapter`` of ``chapter 7``, ``type`` of
+    ``Result type``) is not enough; a multi-word alias needs at
+    least two of its words matched.
+  * Location bridge (see ``_is_location_question`` /
+    ``_relocation_match``): a query asking for a place plus a belief
+    stating a first-person relocation/residence ("I moved to X")
+    counts as a match, with no gazetteer and no hardcoded place.
+
 Token matching between a query token ``q`` and an index token ``t``:
   * equal after light stemming, or one is a prefix of the other with
     the shorter token at least 4 characters long (``kube``/``kubernetes``,
-    ``mongo``/``mongodb``, ``mongod``/``mongodb``);
-  * a shared prefix of at least 5 characters (``dependencies``/``depends``,
-    ``mongoose``/``mongo``, ``transforms``/``transformations``);
+    ``mongo``/``mongodb``, ``mongod``/``mongodb``, ``mongoose``/``mongo``,
+    ``dependencies``/``depends``, ``transforms``/``transformations``);
+  * no shared-prefix rule: a common prefix with neither token a
+    prefix of the other (``component``/``compose``) matches nothing;
   * a Damerau edit distance of at most 1 where a substitution costs 2 —
     i.e. only insertions, deletions and transpositions count
     (``eror``/``error``, ``typscript``/``typescript``, ``Reedis``/``redis``).
@@ -66,7 +80,7 @@ Token matching between a query token ``q`` and an index token ``t``:
     still surfaces the relevant belief.
 
 Ranking is by score descending with a deterministic ``(score, id)``
- tiebreak.  Budget is applied in tier priority order — pinned facts,
+tiebreak.  Budget is applied in tier priority order — pinned facts,
 then relevant beliefs, then open questions — honouring ``top_k``,
 ``max_context_chars`` and ``maxBeliefs`` (default 20 when absent,
 explicit 0 means "return nothing").
@@ -82,7 +96,7 @@ import unicodedata
 from memeval_bridge import AdapterBase, handle, visible
 
 NAME = "sieve"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # Words that carry no retrieval signal on their own.
 STOPWORDS = frozenset(
@@ -178,6 +192,7 @@ def _damerau_le1(a, b):
             return False
     return True
 
+
 def _token_match(q, t):
     """How a query token ``q`` relates to an index token ``t``.
 
@@ -187,6 +202,17 @@ def _token_match(q, t):
     but a short index token must not reach into a longer query token
     (``auth`` must not match ``authentication``, ``fail`` must not
     match ``failure``) — that direction needs at least 5 characters.
+
+    There is deliberately NO shared-prefix rule here (v1 had one: a
+    common prefix of >= 5 characters with neither token a prefix of
+    the other).  A shared prefix is not evidence of the same concept:
+    ``component`` shares "compo" with ``compose`` and ``composition``
+    yet is a different word, and admitting on it returns beliefs
+    about composition for a question about components.  The cases the
+    old rule was written for do not need it: ``mongoose``/``mongo``,
+    ``dependencies``/``depends`` and ``transforms``/``transformations``
+    are all true-prefix matches (one stem is a prefix of the other),
+    so they still match.  A shared prefix alone matches nothing.
     """
     if not q or not t:
         return None
@@ -197,14 +223,6 @@ def _token_match(q, t):
         return "prefix"
     if len(ts) >= 5 and qs.startswith(ts):
         return "prefix"
-    common = 0
-    for x, y in zip(qs, ts):
-        if x == y:
-            common += 1
-        else:
-            break
-    if common >= 5:
-        return "prefix"
     if min(len(qs), len(ts)) >= 4 and _damerau_le1(qs, ts):
         return "fuzzy"
     return None
@@ -213,6 +231,35 @@ def _token_match(q, t):
 def _phrase_tokens(text):
     """Tokens of a phrase (alias / canonical name), stopwords kept out."""
     return [t for t in _tokens(text) if t not in STOPWORDS]
+
+
+def _is_location_question(query):
+    """True when the query asks for a place: "which/what city/town/
+    country/...", or "where ... live".  Read off the raw query text,
+    before stopword removal (``where`` is a stopword)."""
+    q = _normalize(query)
+    if re.search(r"\b(which|what)\s+(city|town|village|country|state|province|place)\b", q):
+        return True
+    if re.search(r"\bwhere\b[^.]{0,40}\blive\b", q):
+        return True
+    return False
+
+
+def _relocation_match(content):
+    """True when the belief states a first-person relocation or
+    residence to/in a named place: "I moved to Lisbon", "I live in
+    Berlin".  The place itself is never checked against any list —
+    any capitalised word after to/in counts, so this is a pattern,
+    not a gazetteer."""
+    if not content:
+        return False
+    return bool(
+        re.search(
+            r"\bI\s+(moved|relocated|live|lived|am living|was living"
+            r"|am based|was based|grew up|was born)\s+(to|in|at)\s+[A-Z][A-Za-z]+",
+            content,
+        )
+    )
 
 
 class _Belief:
@@ -368,29 +415,52 @@ class Adapter(AdapterBase):
                 continue
             out.append(b)
         return out
-    def _match_query(self, belief, query_tokens, doc_freq):
+
+    def _match_query(self, belief, query_tokens, doc_freq, loc_question=False):
         """Score a belief against the tokenised query.
 
-        Returns (score, alias_hits, canon_hits, content_terms, fuzzy_hits).
+        Returns (score, alias_hits, canon_hits, content_terms,
+        fuzzy_hits, loc_match).
+
+        Alias hits are phrase-aware: an alias is a concept name, so a
+        single shared word of a multi-word alias is not evidence the
+        query is about that concept (``chapter`` alone does not mean
+        the ``chapter 7`` POV belief; ``type`` alone does not mean
+        ``Result type``).  An alias counts only when it is a single
+        token and matched, or at least two of its tokens are matched
+        by the query.  Canonical names are single identifiers, so
+        their tokens count as before.
         """
         alias_hits = 0
         canon_hits = 0
         fuzzy_hits = 0
-        # Alias phrases: count query tokens that match any alias token.
-        alias_tokens = []
-        for alias in belief.aliases:
-            alias_tokens.extend(_phrase_tokens(alias))
+        # Alias phrases: count query tokens that match any alias token,
+        # but only through aliases that qualify as a phrase (see above).
         canon_tokens = _phrase_tokens(belief.canonical.replace("_", " "))
         matched_alias = set()
+        for alias in belief.aliases:
+            toks = _phrase_tokens(alias)
+            if not toks:
+                continue
+            matched_toks = set()
+            for at in toks:
+                for qt in query_tokens:
+                    kind = _token_match(qt, at)
+                    if kind:
+                        matched_toks.add(at)
+                        if kind == "fuzzy":
+                            fuzzy_hits += 1
+                        break
+            # Single-token alias: one match is the whole concept.
+            # Multi-token alias: need at least two of its words.
+            if len(toks) == 1 or len(matched_toks) >= 2:
+                for qt in query_tokens:
+                    for at in matched_toks:
+                        if _token_match(qt, at):
+                            matched_alias.add(qt)
+                            break
         matched_canon = set()
         for qt in query_tokens:
-            for at in alias_tokens:
-                kind = _token_match(qt, at)
-                if kind:
-                    matched_alias.add(qt)
-                    if kind == "fuzzy":
-                        fuzzy_hits += 1
-                    break
             for ct in canon_tokens:
                 kind = _token_match(qt, ct)
                 if kind:
@@ -409,14 +479,21 @@ class Adapter(AdapterBase):
                     content_terms.add(qs)
                     break
         content_score = self._bm25(belief, query_tokens, doc_freq)
+        # Location bridge (no gazetteer, no hardcoded place names):
+        # when the query asks for a place ("which city ...", "where
+        # ... live") and the belief states a first-person relocation
+        # or residence ("I moved to X", "I live in X"), the stated
+        # place answers the question even though no word overlaps.
+        loc_match = bool(loc_question and _relocation_match(belief.content))
         score = (
             6.0 * alias_hits
             + 5.0 * canon_hits
             + 3.0 * fuzzy_hits
             + content_score
             + 0.5 * len(content_terms)
+            + (8.0 if loc_match else 0.0)
         )
-        return score, alias_hits, canon_hits, content_terms, fuzzy_hits
+        return score, alias_hits, canon_hits, content_terms, fuzzy_hits, loc_match
 
     def _bm25(self, belief, query_tokens, doc_freq):
         """Plain BM25 (k1=1.2, b=0.75) over the belief content."""
@@ -448,7 +525,9 @@ class Adapter(AdapterBase):
 
     def _is_candidate(self, score_tuple, doc_freq, query_tokens):
         """A belief reaches relevantBeliefs only on a strong signal."""
-        _, alias_hits, canon_hits, content_terms, _ = score_tuple
+        _, alias_hits, canon_hits, content_terms, _, loc_match = score_tuple
+        if loc_match:
+            return True
         if alias_hits >= 1 or canon_hits >= 1:
             return True
         return len(content_terms) >= 2
@@ -542,10 +621,11 @@ class Adapter(AdapterBase):
 
         eligible = self._eligible(ns, req)
         doc_freq = self._doc_freq(eligible)
+        loc_question = _is_location_question(query)
 
         scored = {}
         for b in eligible:
-            scored[b.id] = self._match_query(b, query_tokens, doc_freq)
+            scored[b.id] = self._match_query(b, query_tokens, doc_freq, loc_question)
 
         def relevance_key(belief):
             score = scored[belief.id][0]
