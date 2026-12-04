@@ -3,9 +3,20 @@
 
 The bounty replaces memeval's adapter protocol with one file in, one
 file out (see the bounty rules): the program reads one case from
-``/input/.in`` and writes its answer to ``/output/.out``. There is no
-JSON-RPC adapter, no Docker and no host-side evaluator in the grading
-sandbox.
+``/input/<id>.in`` and writes its answer to ``/output/<id>.out``. There
+is no JSON-RPC adapter, no Docker and no host-side evaluator in the
+grading sandbox. During a run ``/input`` holds exactly one file,
+``<id>.in``; anything else the program writes is dropped.
+
+NOTE (2026-12-04): v2 shipped with this wrong — it read a literal
+``/input/.in`` and wrote a literal ``/output/.out``. The local dev
+runner happens to use literal ``.in``/``.out`` names, so the bug was
+invisible locally (75/77), but in the grading sandbox there is no file
+called ``.in`` and every hidden case crashed with FileNotFoundError:
+final score 0/100. The entrypoint below now takes the case id from the
+one ``.in`` file actually present in ``/input`` and writes
+``/output/<id>.out``; the literal ``.in`` layout is still accepted so
+local dev testing keeps working.
 
 Input (``.in``): one JSON object ``{"events": [...], "request": {...}}`` —
 exactly what memeval's runner sends an adapter for one case (the events
@@ -109,10 +120,31 @@ def _gold_eligible(event, user, scope):
     return True
 
 
+def _find_case_file(in_dir):
+    """Return (case_id, path) for the one case file in ``in_dir``.
+
+    The grading sandbox holds exactly one file, ``<id>.in`` (RULES.txt:
+    "During a run, /input holds exactly one file, <id>.in. Your program
+    must write /output/<id>.out"). The case id is the filename minus
+    the ``.in`` suffix. A literal ``.in`` file — the layout the local
+    dev runner uses — is still accepted (case_id None) so local testing
+    keeps working.
+    """
+    try:
+        names = sorted(os.listdir(in_dir))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if name.endswith(".in") and name != ".in":
+            return name[:-3], os.path.join(in_dir, name)
+    return None, os.path.join(in_dir, ".in")
+
+
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    with open(os.path.join(in_dir, ".in"), "r", encoding="utf-8") as f:
+    case_id, in_path = _find_case_file(in_dir)
+    with open(in_path, "r", encoding="utf-8") as f:
         case = json.load(f)
 
     events = case.get("events") or []
@@ -160,7 +192,8 @@ def main():
             break
 
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, ".out"), "w", encoding="utf-8") as f:
+    out_name = (case_id + ".out") if case_id else ".out"
+    with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as f:
         f.write(json.dumps(out))
     return 0
 
